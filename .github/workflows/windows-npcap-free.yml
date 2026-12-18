@@ -1,0 +1,100 @@
+name: EasyTier 2.7.0 Windows Npcap-free experiment
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/windows-npcap-free.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      UPSTREAM_COMMIT: 8b7f1f0196edb5b580829ed5f135050fb5853478
+      FEATURES: cli,wireguard,websocket,smoltcp,tun,socks5,kcp,quic,magic-dns,zstd,upnp,icmp-proxy,management,endpoint-discovery,extended-services,linux-netlink,tcp-hole-punch,mimalloc
+    steps:
+      - name: Checkout pinned upstream
+        uses: actions/checkout@v5
+        with:
+          repository: EasyTier/EasyTier
+          ref: 8b7f1f0196edb5b580829ed5f135050fb5853478
+          persist-credentials: false
+          submodules: recursive
+      - name: Prepare upstream build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          target: x86_64-pc-windows-msvc
+          gui: 'false'
+          pnpm: 'false'
+          token: ${{ github.token }}
+      - name: Verify source and dependency graph
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force evidence | Out-Null
+          $commit = git rev-parse HEAD
+          if ($commit -ne $env:UPSTREAM_COMMIT) { throw 'Wrong upstream commit' }
+          @("commit=$commit", "target=$env:TARGET", "features=$env:FEATURES", "runner=$env:ImageOS", "image_version=$env:ImageVersion") | Set-Content evidence/provenance.txt
+          rustc -Vv | Add-Content evidence/provenance.txt
+          cargo -V | Add-Content evidence/provenance.txt
+          protoc --version | Add-Content evidence/provenance.txt
+          $tree = cargo tree --locked -p easytier --target $env:TARGET --no-default-features --features $env:FEATURES -e normal,build
+          if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+          $tree | Set-Content evidence/cargo-tree.txt
+          if ($tree | Select-String -Pattern '(?i)\b(pnet_datalink|pnet_sys|pcap|npcap|wpcap)\b') { throw 'Npcap-related dependency remains' }
+      - name: Build native binaries
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target $env:TARGET -p easytier --no-default-features --features $env:FEATURES --bin easytier-core --bin easytier-cli
+          if ($LASTEXITCODE -ne 0) { throw 'Build failed' }
+          if (git status --porcelain --untracked-files=no) { throw 'Tracked upstream files changed' }
+      - name: Inspect PE imports and smoke test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$dumpbin) { throw 'dumpbin not found' }
+          $npcapServices = @(Get-Service -Name npcap,npf -ErrorAction SilentlyContinue)
+          $npcapFiles = @(Get-ChildItem "$env:SystemRoot\System32\Npcap","$env:SystemRoot\SysWOW64\Npcap" -ErrorAction SilentlyContinue)
+          $npcapDlls = @(Get-Item "$env:SystemRoot\System32\Packet.dll","$env:SystemRoot\System32\wpcap.dll","$env:SystemRoot\SysWOW64\Packet.dll","$env:SystemRoot\SysWOW64\wpcap.dll" -ErrorAction SilentlyContinue)
+          @("npcap_services=$($npcapServices.Count)", "npcap_files=$($npcapFiles.Count)", "npcap_dlls=$($npcapDlls.Count)") | Set-Content evidence/runner-npcap.txt
+          New-Item -ItemType Directory -Force output | Out-Null
+          foreach ($name in @('easytier-core','easytier-cli')) {
+            $exe = Join-Path "target/$env:TARGET/release" "$name.exe"
+            $imports = & $dumpbin.FullName /IMPORTS $exe
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed: $name" }
+            $imports | Set-Content "evidence/$name-imports.txt"
+            if ($imports | Select-String -Pattern '(?i)\b(packet|wpcap|npcap)\.dll\b') { throw "Npcap DLL import: $name" }
+            & $exe --version | Tee-Object -FilePath "evidence/$name-version.txt"
+            if ($LASTEXITCODE -ne 0) { throw "Version failed: $name" }
+            & $exe --help | Set-Content "evidence/$name-help.txt"
+            if ($LASTEXITCODE -ne 0) { throw "Help failed: $name" }
+            Copy-Item $exe output/
+          }
+          Copy-Item LICENSE,Cargo.lock,Cargo.toml output/
+          Copy-Item easytier/Cargo.toml output/easytier-Cargo.toml
+          Get-ChildItem output -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" } | Set-Content output/SHA256SUMS.txt
+          Copy-Item evidence output/evidence -Recurse
+      - name: Upload diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: windows-npcap-free-evidence
+          path: evidence/
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Upload candidate
+        uses: actions/upload-artifact@v5
+        with:
+          name: easytier-2.7.0-windows-x64-npcap-free-experiment
+          path: output/
+          if-no-files-found: error
+          retention-days: 7
